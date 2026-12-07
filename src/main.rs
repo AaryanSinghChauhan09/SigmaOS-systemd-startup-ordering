@@ -1,164 +1,147 @@
-//! SigmaOS-systemd-startup-ordering — CLI over the persistent ordering store.
+//! SigmaOS-systemd-starting-ordering — startup ordering CLI.
 //!
 //! Commands:
-//!   ordering add <id> <name> [kind] [detail]
-//!   ordering list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   show <unit>          ordering directives for a unit file
+//!   order <u1> <u2> ...   topological startup order for given units
+//!   closure <u1> ...      Wants/Requires transitive closure
+//!   analyze <unit>        ordering edges + prereqs display
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_STARTUP_ORDERING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-startup-ordering.db`.
+//! Env: SIGMAOS_UNIT_DIRS.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_startup_ordering::{Event, Ordering, SystemdStartupOrdering};
+use systemd_startup_ordering::{load_ordering, parse_ordering, requirement_closure, topo_sort};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-startup-ordering: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-startup-ordering [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 ordering add <id> <name> [kind] [detail]\n\
-         \x20 ordering list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_STARTUP_ORDERING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-startup-ordering.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-startup-ordering.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-startup-ordering.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-systemd-startup-ordering <show|order|closure|analyze> ...");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdStartupOrdering::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "ordering" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_ordering(Ordering {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "show" => {
+            let Some(u) = args.get(1) else { return usage() };
+            match load_ordering(u) {
+                Some(o) => {
+                    println!("unit: {} ({})", o.name, o.kind);
+                    println!("after: {:?}", o.after);
+                    println!("before: {:?}", o.before);
+                    println!("conflicts: {:?}", o.conflicts);
+                    println!("wants: {:?}", o.wants);
+                    println!("requires: {:?}", o.requires);
+                    println!("default_dependencies_disabled: {}", o.default_dependencies);
+                    ExitCode::SUCCESS
+                }
+                None => fail(format!("unit file not found: {u}")),
+            }
+        }
+        "order" => {
+            let units = &args[1..];
+            if units.is_empty() {
+                return usage();
+            }
+            let mut orderings = Vec::new();
+            for u in units {
+                match load_ordering(u) {
+                    Some(o) => orderings.push(o),
+                    None => eprintln!("warning: {u} not found, treating as empty"),
                 }
             }
-            Some("list") => {
-                for it in store.orderings() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            match topo_sort(&orderings) {
+                Ok(order) => {
+                    for (i, u) in order.iter().enumerate() {
+                        println!("{:>3}. {}", i + 1, u);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(cycle) => {
+                    eprintln!("ordering cycle detected among: {cycle:?}");
+                    ExitCode::from(1)
                 }
             }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        }
+        "closure" => {
+            let units = &args[1..];
+            if units.is_empty() {
+                return usage();
+            }
+            let mut orderings = Vec::new();
+            for u in units {
+                if let Some(o) = load_ordering(u) {
+                    orderings.push(o);
+                } else {
+                    // Include as name-only ordering so it's in closure.
+                    orderings.push(parse_ordering(u, ""));
                 }
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
+            let closure = requirement_closure(&orderings);
+            for u in closure {
+                println!("{u}");
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("orderings: {}", store.ordering_count());
-            println!("events: {}", store.event_count());
+            ExitCode::SUCCESS
+        }
+        "analyze" => {
+            let Some(u) = args.get(1) else { return usage() };
+            match load_ordering(u) {
+                Some(o) => {
+                    println!("{u}:");
+                    println!(
+                        "  after:    {}",
+                        if o.after.is_empty() {
+                            "(none)".into()
+                        } else {
+                            o.after.iter().cloned().collect::<Vec<_>>().join(" ")
+                        }
+                    );
+                    println!(
+                        "  before:   {}",
+                        if o.before.is_empty() {
+                            "(none)".into()
+                        } else {
+                            o.before.iter().cloned().collect::<Vec<_>>().join(" ")
+                        }
+                    );
+                    println!(
+                        "  wants:    {}",
+                        if o.wants.is_empty() {
+                            "(none)".into()
+                        } else {
+                            o.wants.iter().cloned().collect::<Vec<_>>().join(" ")
+                        }
+                    );
+                    println!(
+                        "  requires: {}",
+                        if o.requires.is_empty() {
+                            "(none)".into()
+                        } else {
+                            o.requires.iter().cloned().collect::<Vec<_>>().join(" ")
+                        }
+                    );
+                    println!(
+                        "  conflicts:{}",
+                        if o.conflicts.is_empty() {
+                            " (none)".into()
+                        } else {
+                            format!(
+                                " {}",
+                                o.conflicts.iter().cloned().collect::<Vec<_>>().join(" ")
+                            )
+                        }
+                    );
+                    ExitCode::SUCCESS
+                }
+                None => fail(format!("unit file not found: {u}")),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
