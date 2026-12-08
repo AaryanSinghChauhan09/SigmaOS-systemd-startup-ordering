@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-systemd-starting-ordering — startup ordering CLI.
 //!
 //! Commands:
