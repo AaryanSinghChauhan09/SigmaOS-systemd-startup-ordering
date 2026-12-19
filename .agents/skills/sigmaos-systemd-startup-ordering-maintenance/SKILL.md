@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-startup-ordering-maintenance
-description: Maintain SigmaOS-systemd-startup-ordering (system): systemd startup ordering
+description: "Maintain SigmaOS-systemd-startup-ordering (system): systemd startup ordering"
 ---
 
 # SigmaOS-systemd-startup-ordering Maintenance & Parity Skill
