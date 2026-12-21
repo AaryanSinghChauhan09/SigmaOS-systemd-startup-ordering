@@ -7,7 +7,7 @@ description = "systemd startup ordering"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-systemd-startup-ordering"]
 depends_on = []
 
 [maturity]
