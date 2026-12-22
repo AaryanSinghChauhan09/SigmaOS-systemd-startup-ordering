@@ -3,7 +3,7 @@ name = "SigmaOS-systemd-startup-ordering"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS systemd-startup-ordering component - init_system"
+description = "systemd startup ordering"
 
 [lib]
 name = "systemd_startup_ordering"
