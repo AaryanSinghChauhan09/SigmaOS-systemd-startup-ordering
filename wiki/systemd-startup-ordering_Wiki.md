@@ -4,7 +4,7 @@ systemd startup ordering
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-startup-ordering`
 - **Maturity:** Implemented
 - **Language:** rust
 
